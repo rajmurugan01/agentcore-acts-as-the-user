@@ -40,8 +40,9 @@ flowchart LR
 
 The lesson from cases 1 and 2: a policy does nothing if the asking user's identity never reaches the Gateway.
 Case 4 is the limit: the policies here decide on the JWT claims and the tool arguments only. They do not ask the
-shop's staff system whether the person still works there. Closing that gap takes short token lifetimes,
-revocation, and a live check in the tool for anything high risk.
+shop's staff system whether the person still works there. Short token lifetimes narrow that gap, and anything high risk
+needs a live check in the tool. Do not count on revocation: revoked Cognito tokens still pass checks that only
+verify signature and expiry.
 
 ## A sharp edge: group names
 
