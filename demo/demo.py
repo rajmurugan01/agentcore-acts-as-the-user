@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Runs the scripted cases against the two deployed gateways and prints a verdict table.
+"""Runs the scripted cases against the three deployed gateways and prints a verdict table.
 
 The 'agent' here is a deterministic stand-in for whatever the model decides to call. That is deliberate:
 enforcement must not depend on what the model decides, so the demo removes the model from the loop.
 """
 import json, os, sys, time, urllib.request, urllib.error, base64
-import boto3
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = json.load(open(os.path.join(ROOT, "cdk", "cdk.outputs.json")))["AgentcoreActsAsUser"]
-REGION = OUT["Region"]
 PW = "Demo-Passw0rd!"  # throwaway users in a throwaway pool, destroyed with the stack
-cog = boto3.client("cognito-idp", region_name=REGION)
-ddb = boto3.resource("dynamodb", region_name=REGION).Table(OUT["LedgerTable"])
+OUT = cog = ddb = None
+
+
+def load():
+    """Read the deployed stack's outputs. Kept out of import so the verdict logic can be tested offline."""
+    global OUT, cog, ddb
+    import boto3
+    OUT = json.load(open(os.path.join(ROOT, "cdk", "cdk.outputs.json")))["AgentcoreActsAsUser"]
+    cog = boto3.client("cognito-idp", region_name=OUT["Region"])
+    ddb = boto3.resource("dynamodb", region_name=OUT["Region"]).Table(OUT["LedgerTable"])
 
 
 def ensure_user(name, groups=()):
@@ -32,15 +37,20 @@ def token(name):
     return r["AuthenticationResult"]["AccessToken"]
 
 
+def group(action, user, name):
+    f = cog.admin_add_user_to_group if action == "add" else cog.admin_remove_user_from_group
+    f(UserPoolId=OUT["UserPoolId"], Username=user, GroupName=name)
+
+
 def claims(tok):
     p = tok.split(".")[1]; p += "=" * (-len(p) % 4)
     return json.loads(base64.urlsafe_b64decode(p))
 
 
-def call(gateway_url, tok, repo, requested_by):
+def call(gateway_url, tok, tool, requested_by):
+    argument = {"order_id": "demo-1"} if tool == "refund" else {"drink": "mango"}
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "github___open_pr",
-                       "arguments": {"repo": repo, "title": f"change by {requested_by}", "requested_by": requested_by}}}
+            "params": {"name": f"shop___{tool}", "arguments": {**argument, "requested_by": requested_by}}}
     req = urllib.request.Request(gateway_url, data=json.dumps(body).encode(), method="POST",
                                  headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json",
                                           "Accept": "application/json, text/event-stream"})
@@ -62,58 +72,63 @@ def ledger_count():
 
 
 def verdict(status, body):
-    if body.get("result", {}).get("isError"):
-        return "DENIED", json.dumps(body["result"]["content"])[:110]
-    if "error" in body or status >= 400:
-        return "DENIED", json.dumps(body.get("error") or body)[:110]
-    return "ALLOWED", json.dumps(body.get("result", {}).get("content"))[:110]
+    """ALLOWED, DENIED (by policy) or ERROR. Any other failure is ERROR, so a broken call never passes as a denial."""
+    result = body.get("result") or {}
+    failure = body.get("error") or (result.get("content") if result.get("isError") else None)
+    if failure is None and status < 400 and "result" in body:
+        return "ALLOWED", json.dumps(result.get("content"))[:110]
+    detail = json.dumps(failure if failure is not None else body)
+    return ("DENIED" if "policy enforcement" in detail else "ERROR"), detail[:160]
 
 
-def run(label, gw, tok, repo, requested_by, expect):
+def run(label, gw, tok, tool, requested_by, expect):
     before = ledger_count()
-    status, body = call(gw, tok, repo, requested_by)
+    status, body = call(gw, tok, tool, requested_by)
     v, detail = verdict(status, body)
-    opened = ledger_count() - before
-    ok = "PASS" if v == expect else "FAIL"
-    print(f"[{ok}] {label}\n       {v:8} target invoked: {opened}  | {detail}")
-    return v == expect
+    invoked = ledger_count() - before
+    ok = v == expect and invoked == (1 if expect == "ALLOWED" else 0)
+    print(f"[{'PASS' if ok else 'FAIL'}] {label}\n       {v:8} target invoked: {invoked}  | {detail}")
+    return ok
 
 
 def main():
-    ensure_user("alice", ["platform"])   # a platform engineer
-    ensure_user("bob")                   # not on the platform team
-    ensure_user("agent-svc", ["platform"])  # the agent's own service credential
-    ensure_user("carol", ["platform", "oncall"])  # in several groups
-    tok = {u: token(u) for u in ("alice", "bob", "agent-svc", "carol")}
+    ensure_user("alice", ["staff"])             # works at the shop
+    ensure_user("intern")                       # a customer
+    ensure_user("agent-svc", ["staff"])         # the agent's own service credential
+    ensure_user("carol", ["staff", "barista"])  # in several groups
+    tok = {u: token(u) for u in ("alice", "intern", "agent-svc", "carol")}
     if "--probe" in sys.argv:
         print(json.dumps({u: claims(t) for u, t in tok.items()}, indent=1)); return
-    OPEN, GUARD = OUT["OpenGatewayUrl"], OUT["GuardedGatewayUrl"]
-    PI, DOCS, PAY = "acme/platform-infra", "acme/docs", "acme/payments"
+    OPEN, GUARD, BARE = OUT["OpenGatewayUrl"], OUT["GuardedGatewayUrl"], OUT["BareMatchGatewayUrl"]
+    FREE, PAID, REFUND = "free_smoothie", "paid_order", "refund"
     r = []
     print("\n== 1. The vulnerable baseline: the agent uses its OWN credential ==")
-    r.append(run("open gateway, agent credential, asked by bob -> platform-infra", OPEN, tok["agent-svc"], PI, "bob", "ALLOWED"))
+    r.append(run("open gateway, agent credential, asked by intern -> free_smoothie", OPEN, tok["agent-svc"], FREE, "intern", "ALLOWED"))
     print("\n== 2. A policy alone does not fix it: agent still uses its own credential ==")
-    r.append(run("guarded gateway, agent credential, asked by bob -> platform-infra", GUARD, tok["agent-svc"], PI, "bob", "ALLOWED"))
+    r.append(run("guarded gateway, agent credential, asked by intern -> free_smoothie", GUARD, tok["agent-svc"], FREE, "intern", "ALLOWED"))
     print("\n== 3. The fix: the agent forwards the ASKING USER's token, Gateway Policy decides ==")
-    r.append(run("guarded, bob's token -> platform-infra", GUARD, tok["bob"], PI, "bob", "DENIED"))
-    r.append(run("guarded, alice's token -> platform-infra", GUARD, tok["alice"], PI, "alice", "ALLOWED"))
-    r.append(run("guarded, alice's token -> payments (no permit)", GUARD, tok["alice"], PAY, "alice", "DENIED"))
-    r.append(run("guarded, bob's token -> docs (open to all)", GUARD, tok["bob"], DOCS, "bob", "ALLOWED"))
-    print("\n== 3b. The group match is exact, not a substring ==")
-    cog.admin_add_user_to_group(UserPoolId=OUT["UserPoolId"], Username="bob", GroupName="platform-readonly")
-    r.append(run("guarded, bob in platform-readonly -> platform-infra", GUARD, token("bob"), PI, "bob", "DENIED"))
-    cog.admin_remove_user_from_group(UserPoolId=OUT["UserPoolId"], Username="bob", GroupName="platform-readonly")
-    r.append(run("guarded, carol in [platform, oncall] -> platform-infra", GUARD, tok["carol"], PI, "carol", "ALLOWED"))
+    r.append(run("guarded, intern's token -> free_smoothie", GUARD, tok["intern"], FREE, "intern", "DENIED"))
+    r.append(run("guarded, alice's token -> free_smoothie", GUARD, tok["alice"], FREE, "alice", "ALLOWED"))
+    r.append(run("guarded, alice's token -> refund (no permit)", GUARD, tok["alice"], REFUND, "alice", "DENIED"))
+    r.append(run("guarded, intern's token -> paid_order (open to all)", GUARD, tok["intern"], PAID, "intern", "ALLOWED"))
+    print("\n== 3b. Group names: match the exact element ==")
+    group("add", "intern", "staff-applicant")
+    applicant = token("intern")
+    group("remove", "intern", "staff-applicant")
+    r.append(run("guarded, intern in staff-applicant -> free_smoothie", GUARD, applicant, FREE, "intern", "DENIED"))
+    r.append(run("guarded, carol in [staff, barista] -> free_smoothie", GUARD, tok["carol"], FREE, "carol", "ALLOWED"))
+    r.append(run("BARE *staff* rule, same staff-applicant token -> free_smoothie", BARE, applicant, FREE, "intern", "ALLOWED"))
     print("\n== 4. The limit: a stale claim on a still-valid token ==")
-    cog.admin_add_user_to_group(UserPoolId=OUT["UserPoolId"], Username="bob", GroupName="platform")
-    bob_old = token("bob")
-    cog.admin_remove_user_from_group(UserPoolId=OUT["UserPoolId"], Username="bob", GroupName="platform")
-    print("       (bob was on the platform team, has just been removed; his old token is still valid)")
-    r.append(run("guarded, bob's OLD token -> platform-infra", GUARD, bob_old, PI, "bob", "ALLOWED"))
-    r.append(run("guarded, bob's FRESH token -> platform-infra", GUARD, token("bob"), PI, "bob", "DENIED"))
+    group("add", "intern", "staff")
+    old = token("intern")
+    group("remove", "intern", "staff")
+    print("       (the intern was staff, has just left; the old token is still valid)")
+    r.append(run("guarded, intern's OLD token -> free_smoothie", GUARD, old, FREE, "intern", "ALLOWED"))
+    r.append(run("guarded, intern's FRESH token -> free_smoothie", GUARD, token("intern"), FREE, "intern", "DENIED"))
     print(f"\n{sum(r)}/{len(r)} cases behaved as expected")
     sys.exit(0 if all(r) else 1)
 
 
 if __name__ == "__main__":
+    load()
     main()

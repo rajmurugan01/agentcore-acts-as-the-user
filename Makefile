@@ -10,10 +10,14 @@ install:
 deploy: install
 	cd cdk && npx cdk deploy --require-approval never --outputs-file cdk.outputs.json
 
+test:
+	python3 -m unittest discover -s demo -v
+
+# Keep the demo's exit code: a plain pipe into tee would hide a failed case.
 demo:
-	python3 demo/demo.py | tee docs/transcript.txt
+	python3 demo/demo.py > docs/transcript.txt; s=$$?; cat docs/transcript.txt; exit $$s
 
 destroy:
 	cd cdk && npx cdk destroy --force
 
-.PHONY: install deploy demo destroy
+.PHONY: install deploy test demo destroy

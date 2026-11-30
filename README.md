@@ -1,65 +1,80 @@
 # The agent should act as the user who asked
 
 A runnable demo of the confused-deputy problem for tool-using agents on Amazon Bedrock AgentCore, and of what
-AgentCore Gateway Policy (Cedar) does and does not fix. Everything runs against a mock target: no GitHub token,
-no real repository, nothing you can hurt.
+AgentCore Gateway Policy (Cedar) does and does not fix. The setting is a smoothie shop where free smoothies are
+a staff perk. Everything runs against a mock target: no real shop, no payments, nothing you can hurt.
 
-It answers two open questions on AWS re:Post:
-[how do you keep an agent from acting beyond the permissions of the user who asked?](https://repost.aws/questions/QUiHdLIIqyTveYH7Dmkm-trg)
-and [multi-tenant calls with each tenant's own JWTs](https://repost.aws/questions/QUyDHzReMZRbG-vb0g1XvepQ).
+It answers the question [how do you keep an agent from acting beyond the permissions of the user who
+asked?](https://repost.aws/questions/QUiHdLIIqyTveYH7Dmkm-trg) and relates to
+[multi-tenant calls with each tenant's own JWTs](https://repost.aws/questions/QUyDHzReMZRbG-vb0g1XvepQ).
+
+> **Changed on 30 November 2026.** The example used to be an agent opening pull requests. It is now a smoothie
+> shop, with the same lesson. The earlier version is tagged
+> [`pull-request-demo`](https://github.com/rajmurugan01/agentcore-acts-as-the-user/tree/pull-request-demo).
 
 ## The idea in one diagram
 
 ```mermaid
 flowchart LR
-  U[User: bob<br/>not on platform team] -->|asks| A[Agent]
+  U[Intern<br/>a customer] -->|asks| A[Agent]
   A -->|"1 agent's own token"| G1[Open Gateway<br/>no policy]
-  A -->|"2 agent's own token"| G2[Guarded Gateway<br/>Cedar policy]
-  A -->|"3 forwards bob's token"| G2
-  G1 --> T[(open_pr target)]
+  A -->|"2 agent's own token"| G2[Guarded Gateway<br/>staff only]
+  A -->|"3 forwards the intern's token"| G2
+  G1 --> T[(free_smoothie target)]
   G2 -->|permit / default deny| T
 ```
 
-## What it shows
+## What it is built to show
 
-| # | Case | Result |
-|---|------|--------|
-| 1 | Agent uses its own credential, no policy | PR opened for bob on `platform-infra` |
-| 2 | Agent uses its own credential, policy attached | **Still opened.** The policy sees the agent, not bob |
-| 3 | Agent forwards bob's token, policy attached | Denied; target never invoked |
-| 3 | Same, alice (platform team) | Allowed for `platform-infra`; denied for `payments` (no permit) |
-| 3b | bob in `platform-readonly`, carol in `platform` + `oncall` | Exact-element match: bob denied, carol allowed |
-| 4 | bob removed from the team, old token still valid | **Allowed.** Cedar only knows what the token says |
+| # | Case | Expected |
+|---|------|----------|
+| 1 | Agent uses its own credential, no policy | Free smoothie for the intern |
+| 2 | Agent uses its own credential, "staff only" policy attached | **Still free.** The policy sees the agent, which is in `staff` |
+| 3 | Agent forwards the intern's token, same policy | Denied; target never invoked |
+| 3 | Alice (staff) | Allowed a free smoothie; denied a refund (no permit) |
+| 3 | Intern places a paid order | Allowed (open to all signed-in users) |
+| 3b | Intern in `staff-applicant`; Carol in `staff` and `barista` | Exact-element match: intern denied, Carol allowed |
+| 3b | Same `staff-applicant` token on a Gateway with a bare `*staff*` rule | **Allowed.** This rule is wrong on purpose |
+| 4 | Intern leaves the staff group, old token still valid | **Allowed.** Cedar only knows what the token says |
 
-The lesson from cases 1 and 2: a policy does nothing if the user's identity never reaches the Gateway.
-Case 4 is the limit: Gateway Policy decides on the JWT claims and the tool arguments only. It cannot ask
-GitHub or Kubernetes whether the person still has access right now. Closing that gap takes short token
-lifetimes, revocation, and a live check in the tool for anything high risk.
+The lesson from cases 1 and 2: a policy does nothing if the asking user's identity never reaches the Gateway.
+Case 4 is the limit: Gateway Policy decides on the JWT claims and the tool arguments only. It cannot ask the
+shop's staff system whether the person still works there. Closing that gap takes short token lifetimes,
+revocation, and a live check in the tool for anything high risk.
 
-## A sharp edge I hit
+## A sharp edge: group names
 
-The `cognito:groups` claim reaches Cedar as a string that looks like `["platform","oncall"]`. My first policy
-used `like "*platform*"`, which also matched a `platform-readonly` group and let bob through. The fix is to
-match the quoted element: `like "*\"platform\"*"`. Both behaviours are in the transcript, tested.
+The `cognito:groups` claim reaches Cedar as a string that looks like `["staff","barista"]`. A rule such as
+`like "*staff*"` also matches `staff-applicant`. Match the quoted element instead:
+`like "*\"staff\"*"`. The third Gateway keeps the wrong rule so you can see the difference. Do not copy it.
+
+## Forwarding a token is the demo's shortcut
+
+In case 3 the script sends the user's own access token to the Gateway. Passing a user's token through is only
+safe when that token was issued for the service receiving it. Here all three Gateways accept tokens from the
+same demo app client, so nothing binds a token to one Gateway. On-behalf-of flows and AgentCore Identity token
+exchange are not tested here.
 
 ## Run it
 
 Needs an AWS account with CDK bootstrapped in us-east-1, Node 20+, Python 3.10+ with boto3.
 
-    make deploy    # about 2 minutes: Cognito, Lambda, DynamoDB, two Gateways, a policy engine, two policies
+    make test      # offline: checks the demo's own PASS/FAIL logic
+    make deploy    # Cognito, Lambda, DynamoDB, three Gateways, two policy engines, three policies
     make demo      # runs the cases and prints PASS/FAIL per case (transcript in docs/transcript.txt)
     make destroy   # removes everything
 
-The "agent" is a deterministic script standing in for whatever the model decides to call. That is deliberate:
-enforcement must not depend on the model's decisions, so the model is out of the loop. The demo users and
-password are throwaway and live only in the demo user pool.
+A case counts as denied only when the Gateway says the policy refused it and the target never ran; any other
+failure is reported as an error. The "agent" is a deterministic script standing in for whatever the model
+decides to call. That is deliberate: enforcement must not depend on the model's decisions, so the model is out
+of the loop. The demo users and password are throwaway and live only in the demo user pool.
 
 ## Cost
 
 Published rates: Gateway $5 per million invocations, Policy $25 per million authorisations
-([pricing](https://aws.amazon.com/bedrock/agentcore/pricing/)). One full demo run makes ten tool calls, so the
-AgentCore side is well under one cent. The small Cognito, DynamoDB and Lambda charges around it are not priced
-here. This is an estimate from list prices, not a measured bill.
+([pricing](https://aws.amazon.com/bedrock/agentcore/pricing/), read 30 September 2026). One full demo run makes
+eleven tool calls, so the AgentCore side is well under one cent. The small Cognito, DynamoDB and Lambda charges
+around it are not priced here. This is an estimate from list prices, not a measured bill.
 
 ## Not in scope
 

@@ -6,14 +6,13 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 
-const TARGET = 'github';
-const TOOL = 'open_pr';
+const TARGET = 'shop';
 
 export class ActsAsUserStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
 
-    // --- Identity: two humans and the agent's own service credential -------------
+    // --- Identity: shop users, a customer and the agent's own service credential ---
     const pool = new cognito.UserPool(this, 'Pool', {
       selfSignUpEnabled: false,
       signInAliases: { username: true },
@@ -24,19 +23,19 @@ export class ActsAsUserStack extends cdk.Stack {
       accessTokenValidity: cdk.Duration.hours(1), // the stale-claim demo relies on this window
       generateSecret: false,
     });
-    for (const g of ['platform', 'platform-readonly', 'oncall']) {
-      new cognito.CfnUserPoolGroup(this, g === 'platform' ? 'PlatformGroup' : `Group-${g}`, { userPoolId: pool.userPoolId, groupName: g });
+    for (const g of ['staff', 'staff-applicant', 'barista']) {
+      new cognito.CfnUserPoolGroup(this, `Group-${g}`, { userPoolId: pool.userPoolId, groupName: g });
     }
 
-    // --- The mock target: records the "PR", never talks to GitHub ----------------
+    // --- The mock shop: records each call, makes and charges nothing -------------
     const ledger = new dynamodb.Table(this, 'Ledger', {
       partitionKey: { name: 'id', type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
-    const fn = new lambda.Function(this, 'OpenPr', {
+    const fn = new lambda.Function(this, 'Shop', {
       runtime: lambda.Runtime.PYTHON_3_13,
-      handler: 'open_pr.handler',
+      handler: 'shop.handler',
       code: lambda.Code.fromAsset('../lambda'),
       environment: { LEDGER: ledger.tableName },
       timeout: cdk.Duration.seconds(10),
@@ -67,20 +66,24 @@ export class ActsAsUserStack extends cdk.Stack {
         allowedClients: [client.userPoolClientId],
       },
     };
-    const toolSchema = {
-      inlinePayload: [{
-        name: TOOL,
-        description: 'Open a pull request against a repository',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            repo: { type: 'string', description: 'owner/name of the repository' },
-            title: { type: 'string', description: 'pull request title' },
-            requested_by: { type: 'string', description: 'who asked the agent (informational only, never trusted)' },
-          },
-          required: ['repo', 'title'],
+    const tool = (name: string, description: string, argument: string) => ({
+      name,
+      description,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          [argument]: { type: 'string' },
+          requested_by: { type: 'string', description: 'who asked the agent (informational only, never trusted)' },
         },
-      }],
+        required: [argument],
+      },
+    });
+    const toolSchema = {
+      inlinePayload: [
+        tool('free_smoothie', 'Give a free smoothie (a staff perk)', 'drink'),
+        tool('paid_order', 'Place a paid smoothie order', 'drink'),
+        tool('refund', 'Refund an order', 'order_id'),
+      ],
     };
     const targetConfiguration = { mcp: { lambda: { lambdaArn: fn.functionArn, toolSchema } } };
     const credentialProviderConfigurations = [{ credentialProviderType: 'GATEWAY_IAM_ROLE' }];
@@ -113,41 +116,58 @@ export class ActsAsUserStack extends cdk.Stack {
       targetConfiguration, credentialProviderConfigurations,
     });
 
-    // Anyone authenticated may open PRs on the docs repo.
-    const docsPolicy = new agentcore.CfnPolicy(this, 'DocsPolicy', {
-      name: 'docs_open_to_all_users',
-      policyEngineId: engine.attrPolicyEngineId,
-      definition: { cedar: { statement: `permit(
+    const rule = (gatewayArn: string, tool: string, condition: string) => `permit(
   principal is AgentCore::OAuthUser,
-  action == AgentCore::Action::"${TARGET}___${TOOL}",
-  resource == AgentCore::Gateway::"${guarded.attrGatewayArn}"
+  action == AgentCore::Action::"${TARGET}___${tool}",
+  resource == AgentCore::Gateway::"${gatewayArn}"
 ) when {
-  context.input.repo == "acme/docs"
-};` } },
+  ${condition}
+};`;
+
+    // Anyone signed in may place a paid order.
+    const paidPolicy = new agentcore.CfnPolicy(this, 'PaidPolicy', {
+      name: 'paid_orders_open_to_all_users',
+      policyEngineId: engine.attrPolicyEngineId,
+      definition: { cedar: { statement: rule(guarded.attrGatewayArn, 'paid_order', 'context.input.drink != ""') } },
     });
-    // Only members of the platform group may open PRs on platform-infra. The groups claim reaches Cedar as the string
-    // ["platform","oncall"], so match the QUOTED element. A bare *platform* also matches "platform-readonly" (tested).
-    // Any other repo (for example acme/payments) has no permit, so default-deny applies.
-    const platformPolicy = new agentcore.CfnPolicy(this, 'PlatformPolicy', {
-      name: 'platform_infra_platform_group_only',
+    // Only staff get a free smoothie. The groups claim reaches Cedar as a string such as ["staff","barista"],
+    // so match the QUOTED element. There is no permit for refund, so default-deny applies to it.
+    const staffPolicy = new agentcore.CfnPolicy(this, 'StaffPolicy', {
+      name: 'free_smoothie_staff_group_only',
       policyEngineId: engine.attrPolicyEngineId,
-      definition: { cedar: { statement: `permit(
-  principal is AgentCore::OAuthUser,
-  action == AgentCore::Action::"${TARGET}___${TOOL}",
-  resource == AgentCore::Gateway::"${guarded.attrGatewayArn}"
-) when {
-  context.input.repo == "acme/platform-infra" &&
-  principal.hasTag("cognito:groups") &&
-  principal.getTag("cognito:groups") like "*\\"platform\\"*"
-};` } },
+      definition: { cedar: { statement: rule(guarded.attrGatewayArn, 'free_smoothie',
+        'principal.hasTag("cognito:groups") &&\n  principal.getTag("cognito:groups") like "*\\"staff\\"*"') } },
+    });
+
+    // --- Gateway 3: BARE MATCH. Deliberately wrong, to show the trap. A bare *staff* also matches
+    // "staff-applicant". Never copy this rule. -------------------------------------
+    const bareEngine = new agentcore.CfnPolicyEngine(this, 'BareEngine', { name: 'acts_as_user_bare_engine' });
+    const bare = new agentcore.CfnGateway(this, 'BareMatchGateway', {
+      name: 'acts-as-user-bare-match',
+      protocolType: 'MCP',
+      roleArn: gwRole.roleArn,
+      authorizerType: 'CUSTOM_JWT',
+      authorizerConfiguration: authorizer,
+      policyEngineConfiguration: { arn: bareEngine.attrPolicyEngineArn, mode: 'ENFORCE' },
+    });
+    const bareTarget = new agentcore.CfnGatewayTarget(this, 'BareMatchTarget', {
+      name: TARGET, gatewayIdentifier: bare.attrGatewayIdentifier,
+      targetConfiguration, credentialProviderConfigurations,
+    });
+    const barePolicy = new agentcore.CfnPolicy(this, 'BareMatchPolicy', {
+      name: 'wrong_bare_staff_match',
+      policyEngineId: bareEngine.attrPolicyEngineId,
+      definition: { cedar: { statement: rule(bare.attrGatewayArn, 'free_smoothie',
+        'principal.hasTag("cognito:groups") &&\n  principal.getTag("cognito:groups") like "*staff*"') } },
     });
     // The role's permissions are a separate IAM::Policy resource. Without this, CloudFormation may create
     // the Gateway first and the engine attach fails with "Access denied while calling GetPolicyEngine".
     const rolePolicy = gwRole.node.findChild('DefaultPolicy').node.defaultChild as cdk.CfnResource;
-    for (const g of [open, guarded]) g.addResourceDependency(rolePolicy);
-    for (const p of [docsPolicy, platformPolicy]) {
+    for (const g of [open, guarded, bare]) g.addResourceDependency(rolePolicy);
+    for (const p of [paidPolicy, staffPolicy]) {
       p.addResourceDependency(guarded); p.addResourceDependency(guardedTarget); // policy validation calls the gateway
     }
+    barePolicy.addResourceDependency(bare); barePolicy.addResourceDependency(bareTarget);
     void openTarget;
 
     new cdk.CfnOutput(this, 'Region', { value: this.region });
@@ -155,6 +175,7 @@ export class ActsAsUserStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'ClientId', { value: client.userPoolClientId });
     new cdk.CfnOutput(this, 'OpenGatewayUrl', { value: open.attrGatewayUrl });
     new cdk.CfnOutput(this, 'GuardedGatewayUrl', { value: guarded.attrGatewayUrl });
+    new cdk.CfnOutput(this, 'BareMatchGatewayUrl', { value: bare.attrGatewayUrl });
     new cdk.CfnOutput(this, 'LedgerTable', { value: ledger.tableName });
     new cdk.CfnOutput(this, 'FunctionName', { value: fn.functionName });
   }
