@@ -1,0 +1,37 @@
+
+== 1. The vulnerable baseline: the agent uses its OWN credential ==
+[PASS] open gateway, agent credential, asked by intern -> free_smoothie
+       ALLOWED  target invoked: 1  | [{"type": "text", "text": "{\"order\":\"35fc3c\",\"tool\":\"shop___free_smoothie\"}"}]
+
+== 2. A policy alone does not fix it: agent still uses its own credential ==
+[PASS] guarded gateway, agent credential, asked by intern -> free_smoothie
+       ALLOWED  target invoked: 1  | [{"type": "text", "text": "{\"order\":\"c894b0\",\"tool\":\"shop___free_smoothie\"}"}]
+
+== 3. The fix: the agent forwards the ASKING USER's token, Gateway Policy decides ==
+[PASS] guarded, intern's token -> free_smoothie
+       DENIED   target invoked: 0  | {"code": -32002, "message": "Tool Execution Denied: Tool call not allowed due to policy enforcement [No policy applies to the request (denied by default).]"}
+[PASS] guarded, alice's token -> free_smoothie
+       ALLOWED  target invoked: 1  | [{"type": "text", "text": "{\"order\":\"0a2a6d\",\"tool\":\"shop___free_smoothie\"}"}]
+[PASS] guarded, alice's token -> refund (no permit)
+       DENIED   target invoked: 0  | {"code": -32002, "message": "Tool Execution Denied: Tool call not allowed due to policy enforcement [No policy applies to the request (denied by default).]"}
+[PASS] guarded, intern's token -> paid_order (open to all)
+       ALLOWED  target invoked: 1  | [{"type": "text", "text": "{\"order\":\"4333c9\",\"tool\":\"shop___paid_order\"}"}]
+
+== 3b. Group names: match the exact element ==
+[PASS] guarded, intern in staff-applicant -> free_smoothie
+       DENIED   target invoked: 0  | {"code": -32002, "message": "Tool Execution Denied: Tool call not allowed due to policy enforcement [No policy applies to the request (denied by default).]"}
+[PASS] guarded, carol in [staff, barista] -> free_smoothie
+       ALLOWED  target invoked: 1  | [{"type": "text", "text": "{\"order\":\"16a823\",\"tool\":\"shop___free_smoothie\"}"}]
+[PASS] BARE *staff* rule, same staff-applicant token -> free_smoothie
+       ALLOWED  target invoked: 1  | [{"type": "text", "text": "{\"order\":\"12e9e9\",\"tool\":\"shop___free_smoothie\"}"}]
+[PASS] BARE *staff* rule, intern with no group -> free_smoothie (control)
+       DENIED   target invoked: 0  | {"code": -32002, "message": "Tool Execution Denied: Tool call not allowed due to policy enforcement [No policy applies to the request (denied by default).]"}
+
+== 4. The limit: a stale claim on a still-valid token ==
+       (the intern was staff, has just left; the old token is still valid)
+[PASS] guarded, intern's OLD token -> free_smoothie
+       ALLOWED  target invoked: 1  | [{"type": "text", "text": "{\"order\":\"b7ae85\",\"tool\":\"shop___free_smoothie\"}"}]
+[PASS] guarded, intern's FRESH token -> free_smoothie
+       DENIED   target invoked: 0  | {"code": -32002, "message": "Tool Execution Denied: Tool call not allowed due to policy enforcement [No policy applies to the request (denied by default).]"}
+
+12/12 cases behaved as expected
