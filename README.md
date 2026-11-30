@@ -35,10 +35,11 @@ flowchart LR
 | 3 | Intern places a paid order | Allowed (open to all signed-in users) |
 | 3b | Intern in `staff-applicant`; Carol in `staff` and `barista` | Exact-element match: intern denied, Carol allowed |
 | 3b | Same `staff-applicant` token on a Gateway with a bare `*staff*` rule | **Allowed.** This rule is wrong on purpose |
+| 3b | Intern with no group on the bare-rule Gateway (control) | Denied |
 | 4 | Intern leaves the staff group, old token still valid | **Allowed.** Cedar only knows what the token says |
 
 The lesson from cases 1 and 2: a policy does nothing if the asking user's identity never reaches the Gateway.
-Case 4 is the limit: Gateway Policy decides on the JWT claims and the tool arguments only. It cannot ask the
+Case 4 is the limit: the policies here decide on the JWT claims and the tool arguments only. They do not ask the
 shop's staff system whether the person still works there. Closing that gap takes short token lifetimes,
 revocation, and a live check in the tool for anything high risk.
 
@@ -73,7 +74,7 @@ of the loop. The demo users and password are throwaway and live only in the demo
 
 Published rates: Gateway $5 per million invocations, Policy $25 per million authorisations
 ([pricing](https://aws.amazon.com/bedrock/agentcore/pricing/), read 30 September 2026). One full demo run makes
-eleven tool calls, so the AgentCore side is well under one cent. The small Cognito, DynamoDB and Lambda charges
+twelve tool calls, so the AgentCore side is well under one cent. The small Cognito, DynamoDB and Lambda charges
 around it are not priced here. This is an estimate from list prices, not a measured bill.
 
 ## Not in scope

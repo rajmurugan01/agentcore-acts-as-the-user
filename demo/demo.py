@@ -63,18 +63,28 @@ def call(gateway_url, tok, tool, requested_by):
         except Exception: return e.code, {"raw": raw}
 
 
-def ledger_count():
-    n, kw = 0, {}
+def ledger():
+    """Every recorded target call, as {id: tool}. Strongly consistent, so a call just made is visible."""
+    items, kw = {}, {}
     while True:
-        r = ddb.scan(Select="COUNT", **kw); n += r["Count"]
-        if "LastEvaluatedKey" not in r: return n
+        r = ddb.scan(ConsistentRead=True, **kw)
+        items.update({i["id"]: i.get("tool") for i in r["Items"]})
+        if "LastEvaluatedKey" not in r: return items
         kw = {"ExclusiveStartKey": r["LastEvaluatedKey"]}
+
+
+def expect_groups(tok, *groups):
+    """Prove a token carries exactly the groups a case label says it does."""
+    have = sorted(claims(tok).get("cognito:groups", []))
+    if have != sorted(groups):
+        sys.exit(f"setup error: expected token groups {sorted(groups)}, got {have}")
+    return tok
 
 
 def verdict(status, body):
     """ALLOWED, DENIED (by policy) or ERROR. Any other failure is ERROR, so a broken call never passes as a denial."""
     result = body.get("result") or {}
-    failure = body.get("error") or (result.get("content") if result.get("isError") else None)
+    failure = body.get("error") or (result if result.get("isError") else None)
     if failure is None and status < 400 and "result" in body:
         return "ALLOWED", json.dumps(result.get("content"))[:110]
     detail = json.dumps(failure if failure is not None else body)
@@ -82,12 +92,12 @@ def verdict(status, body):
 
 
 def run(label, gw, tok, tool, requested_by, expect):
-    before = ledger_count()
+    before = ledger()
     status, body = call(gw, tok, tool, requested_by)
     v, detail = verdict(status, body)
-    invoked = ledger_count() - before
-    ok = v == expect and invoked == (1 if expect == "ALLOWED" else 0)
-    print(f"[{'PASS' if ok else 'FAIL'}] {label}\n       {v:8} target invoked: {invoked}  | {detail}")
+    new = [t for i, t in ledger().items() if i not in before]
+    ok = v == expect and new == ([f"shop___{tool}"] if expect == "ALLOWED" else [])
+    print(f"[{'PASS' if ok else 'FAIL'}] {label}\n       {v:8} target invoked: {len(new)}  | {detail}")
     return ok
 
 
@@ -99,6 +109,8 @@ def main():
     tok = {u: token(u) for u in ("alice", "intern", "agent-svc", "carol")}
     if "--probe" in sys.argv:
         print(json.dumps({u: claims(t) for u, t in tok.items()}, indent=1)); return
+    expect_groups(tok["alice"], "staff"); expect_groups(tok["intern"])
+    expect_groups(tok["agent-svc"], "staff"); expect_groups(tok["carol"], "staff", "barista")
     OPEN, GUARD, BARE = OUT["OpenGatewayUrl"], OUT["GuardedGatewayUrl"], OUT["BareMatchGatewayUrl"]
     FREE, PAID, REFUND = "free_smoothie", "paid_order", "refund"
     r = []
@@ -113,18 +125,19 @@ def main():
     r.append(run("guarded, intern's token -> paid_order (open to all)", GUARD, tok["intern"], PAID, "intern", "ALLOWED"))
     print("\n== 3b. Group names: match the exact element ==")
     group("add", "intern", "staff-applicant")
-    applicant = token("intern")
+    applicant = expect_groups(token("intern"), "staff-applicant")
     group("remove", "intern", "staff-applicant")
     r.append(run("guarded, intern in staff-applicant -> free_smoothie", GUARD, applicant, FREE, "intern", "DENIED"))
     r.append(run("guarded, carol in [staff, barista] -> free_smoothie", GUARD, tok["carol"], FREE, "carol", "ALLOWED"))
     r.append(run("BARE *staff* rule, same staff-applicant token -> free_smoothie", BARE, applicant, FREE, "intern", "ALLOWED"))
+    r.append(run("BARE *staff* rule, intern with no group -> free_smoothie (control)", BARE, tok["intern"], FREE, "intern", "DENIED"))
     print("\n== 4. The limit: a stale claim on a still-valid token ==")
     group("add", "intern", "staff")
-    old = token("intern")
+    old = expect_groups(token("intern"), "staff")
     group("remove", "intern", "staff")
     print("       (the intern was staff, has just left; the old token is still valid)")
     r.append(run("guarded, intern's OLD token -> free_smoothie", GUARD, old, FREE, "intern", "ALLOWED"))
-    r.append(run("guarded, intern's FRESH token -> free_smoothie", GUARD, token("intern"), FREE, "intern", "DENIED"))
+    r.append(run("guarded, intern's FRESH token -> free_smoothie", GUARD, expect_groups(token("intern")), FREE, "intern", "DENIED"))
     print(f"\n{sum(r)}/{len(r)} cases behaved as expected")
     sys.exit(0 if all(r) else 1)
 
