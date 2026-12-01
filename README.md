@@ -16,10 +16,10 @@ asked?](https://repost.aws/questions/QUiHdLIIqyTveYH7Dmkm-trg) and relates to
 
 ```mermaid
 flowchart LR
-  U[Intern<br/>a customer] -->|asks| A[Agent]
+  U[Customer] -->|asks| A[Agent]
   A -->|"1 agent's own token"| G1[Open Gateway<br/>no policy]
   A -->|"2 agent's own token"| G2[Guarded Gateway<br/>staff only]
-  A -->|"3 forwards the intern's token"| G2
+  A -->|"3 forwards the customer's token"| G2
   G1 --> T[(free_smoothie target)]
   G2 -->|permit / default deny| T
 ```
@@ -28,15 +28,15 @@ flowchart LR
 
 | # | Case | Expected |
 |---|------|----------|
-| 1 | Agent uses its own credential, no policy | Free smoothie for the intern |
+| 1 | Agent uses its own credential, no policy | Free smoothie for the customer |
 | 2 | Agent uses its own credential, "staff only" policy attached | **Still free.** The policy sees the agent, which is in `staff` |
-| 3 | Agent forwards the intern's token, same policy | Denied; target never invoked |
+| 3 | Agent forwards the customer's token, same policy | Denied; target never invoked |
 | 3 | Alice (staff) | Allowed a free smoothie; denied a refund (no permit) |
-| 3 | Intern places a paid order | Allowed (open to all signed-in users) |
-| 3b | Intern in `staff-applicant`; Carol in `staff` and `barista` | Exact-element match: intern denied, Carol allowed |
+| 3 | Customer places a paid order | Allowed (open to all signed-in users) |
+| 3b | Customer in `staff-applicant`; Carol in `staff` and `barista` | Exact-element match: customer denied, Carol allowed |
 | 3b | Same `staff-applicant` token on a Gateway with a bare `*staff*` rule | **Allowed.** This rule is wrong on purpose |
-| 3b | Intern with no group on the bare-rule Gateway (control) | Denied |
-| 4 | Intern leaves the staff group, old token still valid | **Allowed.** Cedar only knows what the token says |
+| 3b | Customer with no group on the bare-rule Gateway (control) | Denied |
+| 4 | Customer leaves the staff group, old token still valid | **Allowed.** Cedar only knows what the token says |
 
 The lesson from cases 1 and 2: a policy does nothing if the asking user's identity never reaches the Gateway.
 Case 4 is the limit: the policies here decide on the JWT claims and the tool arguments only. They do not ask the

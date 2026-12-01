@@ -103,41 +103,41 @@ def run(label, gw, tok, tool, requested_by, expect):
 
 def main():
     ensure_user("alice", ["staff"])             # works at the shop
-    ensure_user("intern")                       # a customer
+    ensure_user("customer")                     # asks the agent, not staff
     ensure_user("agent-svc", ["staff"])         # the agent's own service credential
     ensure_user("carol", ["staff", "barista"])  # in several groups
-    tok = {u: token(u) for u in ("alice", "intern", "agent-svc", "carol")}
+    tok = {u: token(u) for u in ("alice", "customer", "agent-svc", "carol")}
     if "--probe" in sys.argv:
         print(json.dumps({u: claims(t) for u, t in tok.items()}, indent=1)); return
-    expect_groups(tok["alice"], "staff"); expect_groups(tok["intern"])
+    expect_groups(tok["alice"], "staff"); expect_groups(tok["customer"])
     expect_groups(tok["agent-svc"], "staff"); expect_groups(tok["carol"], "staff", "barista")
     OPEN, GUARD, BARE = OUT["OpenGatewayUrl"], OUT["GuardedGatewayUrl"], OUT["BareMatchGatewayUrl"]
     FREE, PAID, REFUND = "free_smoothie", "paid_order", "refund"
     r = []
     print("\n== 1. The vulnerable baseline: the agent uses its OWN credential ==")
-    r.append(run("open gateway, agent credential, asked by intern -> free_smoothie", OPEN, tok["agent-svc"], FREE, "intern", "ALLOWED"))
+    r.append(run("open gateway, agent credential, asked by customer -> free_smoothie", OPEN, tok["agent-svc"], FREE, "customer", "ALLOWED"))
     print("\n== 2. A policy alone does not fix it: agent still uses its own credential ==")
-    r.append(run("guarded gateway, agent credential, asked by intern -> free_smoothie", GUARD, tok["agent-svc"], FREE, "intern", "ALLOWED"))
+    r.append(run("guarded gateway, agent credential, asked by customer -> free_smoothie", GUARD, tok["agent-svc"], FREE, "customer", "ALLOWED"))
     print("\n== 3. The fix: the agent forwards the ASKING USER's token, Gateway Policy decides ==")
-    r.append(run("guarded, intern's token -> free_smoothie", GUARD, tok["intern"], FREE, "intern", "DENIED"))
+    r.append(run("guarded, customer's token -> free_smoothie", GUARD, tok["customer"], FREE, "customer", "DENIED"))
     r.append(run("guarded, alice's token -> free_smoothie", GUARD, tok["alice"], FREE, "alice", "ALLOWED"))
     r.append(run("guarded, alice's token -> refund (no permit)", GUARD, tok["alice"], REFUND, "alice", "DENIED"))
-    r.append(run("guarded, intern's token -> paid_order (open to all)", GUARD, tok["intern"], PAID, "intern", "ALLOWED"))
+    r.append(run("guarded, customer's token -> paid_order (open to all)", GUARD, tok["customer"], PAID, "customer", "ALLOWED"))
     print("\n== 3b. Group names: match the exact element ==")
-    group("add", "intern", "staff-applicant")
-    applicant = expect_groups(token("intern"), "staff-applicant")
-    group("remove", "intern", "staff-applicant")
-    r.append(run("guarded, intern in staff-applicant -> free_smoothie", GUARD, applicant, FREE, "intern", "DENIED"))
+    group("add", "customer", "staff-applicant")
+    applicant = expect_groups(token("customer"), "staff-applicant")
+    group("remove", "customer", "staff-applicant")
+    r.append(run("guarded, customer in staff-applicant -> free_smoothie", GUARD, applicant, FREE, "customer", "DENIED"))
     r.append(run("guarded, carol in [staff, barista] -> free_smoothie", GUARD, tok["carol"], FREE, "carol", "ALLOWED"))
-    r.append(run("BARE *staff* rule, same staff-applicant token -> free_smoothie", BARE, applicant, FREE, "intern", "ALLOWED"))
-    r.append(run("BARE *staff* rule, intern with no group -> free_smoothie (control)", BARE, tok["intern"], FREE, "intern", "DENIED"))
+    r.append(run("BARE *staff* rule, same staff-applicant token -> free_smoothie", BARE, applicant, FREE, "customer", "ALLOWED"))
+    r.append(run("BARE *staff* rule, customer with no group -> free_smoothie (control)", BARE, tok["customer"], FREE, "customer", "DENIED"))
     print("\n== 4. The limit: a stale claim on a still-valid token ==")
-    group("add", "intern", "staff")
-    old = expect_groups(token("intern"), "staff")
-    group("remove", "intern", "staff")
-    print("       (the intern was staff, has just left; the old token is still valid)")
-    r.append(run("guarded, intern's OLD token -> free_smoothie", GUARD, old, FREE, "intern", "ALLOWED"))
-    r.append(run("guarded, intern's FRESH token -> free_smoothie", GUARD, expect_groups(token("intern")), FREE, "intern", "DENIED"))
+    group("add", "customer", "staff")
+    old = expect_groups(token("customer"), "staff")
+    group("remove", "customer", "staff")
+    print("       (the customer was staff, has just left; the old token is still valid)")
+    r.append(run("guarded, customer's OLD token -> free_smoothie", GUARD, old, FREE, "customer", "ALLOWED"))
+    r.append(run("guarded, customer's FRESH token -> free_smoothie", GUARD, expect_groups(token("customer")), FREE, "customer", "DENIED"))
     print(f"\n{sum(r)}/{len(r)} cases behaved as expected")
     sys.exit(0 if all(r) else 1)
 

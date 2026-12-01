@@ -11,7 +11,7 @@ def run_with(status, body, invoked, expect, tool="shop___free_smoothie"):
     demo.call = lambda *a: (status, body)
     demo.ledger = lambda: next(snapshots)
     with contextlib.redirect_stdout(io.StringIO()):
-        return demo.run("case", "gw", "tok", "free_smoothie", "intern", expect)
+        return demo.run("case", "gw", "tok", "free_smoothie", "customer", expect)
 
 
 def fake_token(groups):
